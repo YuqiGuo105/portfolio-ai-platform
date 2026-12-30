@@ -12,6 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
+import site.yuqi.agent.generation.ModelCallObservation;
+import site.yuqi.agent.observability.EventRecorder;
 import site.yuqi.agent.guide.WebGuideCatalog;
 
 import java.time.LocalDate;
@@ -46,6 +48,7 @@ public class OpenAiIntentClassifier implements IntentClassifier {
 
     private final ToolRegistry toolRegistry;
     private final WebClient.Builder webClientBuilder;
+    private final EventRecorder events;
     private final ObjectMapper objectMapper;
 
     @Value("${agent.model.openai.api-key:}")
@@ -65,7 +68,8 @@ public class OpenAiIntentClassifier implements IntentClassifier {
 
     public OpenAiIntentClassifier(ToolRegistry toolRegistry,
                                   WebClient.Builder webClientBuilder,
-                                  ObjectMapper objectMapper) {
+                                  ObjectMapper objectMapper, EventRecorder events) {
+        this.events = events;
         this.toolRegistry = toolRegistry;
         this.webClientBuilder = webClientBuilder;
         this.objectMapper = objectMapper;
@@ -124,7 +128,7 @@ public class OpenAiIntentClassifier implements IntentClassifier {
         WebClient client = webClientBuilder.baseUrl(baseUrl).build();
 
         String content;
-        try {
+        try (var call = new ModelCallObservation(events, model, "intent")) {
             JsonNode resp = client.post()
                     .uri("/chat/completions")
                     .header("Authorization", "Bearer " + apiKey)
@@ -146,6 +150,7 @@ public class OpenAiIntentClassifier implements IntentClassifier {
             if (content == null || content.isBlank()) {
                 throw new IntentClassificationException("OpenAI response missing message content.");
             }
+            call.completed(resp.path("usage"));
         } catch (IntentClassificationException e) {
             throw e;
         } catch (Exception e) {

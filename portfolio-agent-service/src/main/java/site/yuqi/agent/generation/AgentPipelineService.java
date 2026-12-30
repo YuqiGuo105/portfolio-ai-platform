@@ -181,7 +181,7 @@ public class AgentPipelineService {
             long pipelineStart = System.currentTimeMillis();
             runLifecycle.begin(runId);
 
-            try {
+            try (var scope = new ModelCallObservation.RunScope(runId)) {
                 BudgetDecision budgetDecision = chatBudgetService.reserveChatRequest();
                 if (!budgetDecision.allowed()) {
                     log.warn("Daily chat budget denied session={} reason={} used={} limit={}",
@@ -308,7 +308,11 @@ public class AgentPipelineService {
                 var preflight = Mono.zip(
                                 Mono.fromCallable(() -> timed(() -> safetyService.checkInput(question, runId)))
                                         .subscribeOn(Schedulers.boundedElastic()),
-                                Mono.fromCallable(() -> timed(() -> routePlanner.plan(intentRequest)))
+                                Mono.fromCallable(() -> {
+                                    try (var routing = new ModelCallObservation.RunScope(runId)) {
+                                        return timed(() -> routePlanner.plan(intentRequest));
+                                    }
+                                })
                                         .subscribeOn(Schedulers.boundedElastic()))
                         .block();
                 if (preflight == null) {
@@ -595,6 +599,9 @@ public class AgentPipelineService {
                 StringBuilder answerBuf = new StringBuilder();
                 Map<String, GeminiGenerationService.GroundedSource> groundedSources = new LinkedHashMap<>();
                 GenerationUsage generationUsage = new GenerationUsage();
+                // The blocking Deep loop records each draft and review directly, not a second aggregate call.
+                var modelRecorded = new java.util.concurrent.atomic.AtomicBoolean(deepLoop);
+                String operation = deepWeb ? "stream_grounded" : "stream_generate";
                 chatBudgetService.recordModelCall(selectedGenerationModel, effectiveDeepMode, deepWeb);
                 String generationSystemPrompt = SYSTEM_PROMPT + ResponseLanguagePolicy.forTarget(
                         routeDecision.intent() == null ? null : routeDecision.intent().language());
@@ -608,8 +615,11 @@ public class AgentPipelineService {
                         ? generationService.streamGenerateGrounded(generationSystemPrompt, userPrompt)
                         : deepLoop
                         ? Mono.fromCallable(() -> {
-                            DeepAnswerLoop.Result result = deepAnswerLoop(sink, selectedGenerationModel, generationUsage, lookupAllowed)
-                                    .run(generationSystemPrompt, deepUserPrompt, question, groundingEvidence, knownChunkIds);
+                            DeepAnswerLoop.Result result;
+                            try (var deepScope = new ModelCallObservation.RunScope(runId)) {
+                                result = deepAnswerLoop(sink, selectedGenerationModel, generationUsage, lookupAllowed)
+                                        .run(generationSystemPrompt, deepUserPrompt, question, groundingEvidence, knownChunkIds);
+                            }
                             checkedEvidence.set(result.evidence());
                             deepResult.set(result);
                             return new GeminiGenerationService.GroundedChunk(result.answer(), List.of());
@@ -627,7 +637,7 @@ public class AgentPipelineService {
                             // Draft tokens are held until validation, so a later correction cannot leave
                             // fabricated or blocked content already visible to the visitor.
                         })
-                        .doOnComplete(() -> {
+                        .doOnComplete(ModelCallObservation.inRun(runId, () -> {
                             runLifecycle.transition(runId, AgentRunState.FINALIZING);
                             String fullAnswer = answerBuf.toString();
                             String finalAnswer = fullAnswer.trim();
@@ -670,15 +680,15 @@ public class AgentPipelineService {
                             }
 
                             // Emit: model_call.completed
-                            eventRecorder.record(PlatformEvent.now(EventTypes.MODEL_CALL_COMPLETED)
+                            if (modelRecorded.compareAndSet(false, true)) eventRecorder.record(PlatformEvent.now(EventTypes.MODEL_CALL_COMPLETED)
                                     .runId(runId)
                                     .service("agent-runtime-service")
                                     .latencyMs(generationLatency)
                                     .status("success")
                                     .payload(Map.of(
-                                            "provider", "google",
+                                            "provider", ModelCallObservation.provider(selectedGenerationModel),
                                             "model", selectedGenerationModel,
-                                            "operation", "stream_generate",
+                                            "operation", operation,
                                             "promptVersion", "portfolio_assistant_v5",
                                             "usage", generationUsage.snapshot(selectedGenerationModel),
                                             "outputLength", fullAnswer.length()))
@@ -787,16 +797,17 @@ public class AgentPipelineService {
                             }
                             sink.next(doneEvent());
                             sink.complete();
-                        })
-                        .doOnError(e -> {
+                        }))
+                        .doOnError(e -> ModelCallObservation.inRun(runId, () -> {
                             log.error("Generation failed for session={}", sessionId, e);
-                            eventRecorder.record(PlatformEvent.now(EventTypes.MODEL_CALL_COMPLETED)
+                            if (modelRecorded.compareAndSet(false, true)) eventRecorder.record(PlatformEvent.now(EventTypes.MODEL_CALL_COMPLETED)
                                     .runId(runId)
                                     .service("agent-runtime-service")
                                     .latencyMs((int) (System.currentTimeMillis() - generationStart))
                                     .status("failed")
                                     .payload(Map.of("model", selectedGenerationModel,
-                                            "operation", "stream_generate",
+                                            "operation", operation,
+                                            "usage", generationUsage.snapshot(selectedGenerationModel),
                                             "errorType", e.getClass().getSimpleName(),
                                             "draftPublished", false))
                                     .build());
@@ -815,11 +826,20 @@ public class AgentPipelineService {
                             sink.next(answerFinalEvent(answer));
                             sink.next(doneEvent());
                             sink.complete();
-                        })
+                        }).run())
                         .subscribeOn(Schedulers.boundedElastic())
                         .subscribe(ignored -> {}, error -> log.debug("Generation error handled for run={}", runId));
                 sink.onCancel(() -> {
                     generationSubscription.dispose();
+                    if (modelRecorded.compareAndSet(false, true)) {
+                        int elapsed = (int) (System.currentTimeMillis() - generationStart);
+                        Schedulers.boundedElastic().schedule(() -> eventRecorder.record(
+                                PlatformEvent.now(EventTypes.MODEL_CALL_COMPLETED)
+                                        .runId(runId).service("agent-runtime-service")
+                                        .latencyMs(elapsed).status("cancelled")
+                                        .payload(Map.of("model", selectedGenerationModel, "operation", operation,
+                                                "usage", generationUsage.snapshot(selectedGenerationModel))).build()));
+                    }
                     emitRunCompleted(runId, pipelineStart, "failed");
                 });
 

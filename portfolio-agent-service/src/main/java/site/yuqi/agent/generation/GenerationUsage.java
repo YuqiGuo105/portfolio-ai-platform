@@ -10,8 +10,8 @@ final class GenerationUsage {
     private long total = -1;
 
     synchronized void observe(JsonNode receipt) {
-        JsonNode prompt = receipt.path("promptTokenCount");
-        JsonNode tokens = receipt.path("totalTokenCount");
+        JsonNode prompt = receipt.has("prompt_tokens") ? receipt.path("prompt_tokens") : receipt.path("promptTokenCount");
+        JsonNode tokens = receipt.has("total_tokens") ? receipt.path("total_tokens") : receipt.path("totalTokenCount");
         if (!prompt.isIntegralNumber() || !tokens.isIntegralNumber()
                 || !prompt.canConvertToLong() || !tokens.canConvertToLong()) return;
         long in = prompt.longValue(), all = tokens.longValue();

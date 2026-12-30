@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
+import site.yuqi.agent.observability.EventRecorder;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -26,6 +27,7 @@ import java.util.Map;
 public class GeminiGenerationService {
 
     private final WebClient webClient;
+    private final EventRecorder events;
     private final ObjectMapper objectMapper;
 
     @Value("${agent.model.gemini.api-key:${GEMINI_API_KEY:}}")
@@ -70,7 +72,8 @@ public class GeminiGenerationService {
     @Value("${agent.generation.utility-thinking-budget:0}")
     private int utilityThinkingBudget;
 
-    public GeminiGenerationService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper) {
+    public GeminiGenerationService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper, EventRecorder events) {
+        this.events = events;
         this.webClient = webClientBuilder.build();
         this.objectMapper = objectMapper;
     }
@@ -97,14 +100,7 @@ public class GeminiGenerationService {
                 .bodyToFlux(String.class)
                 .timeout(Duration.ofSeconds(60))
                 .filter(line -> line != null && !line.isBlank())
-                .doOnNext(line -> {
-                    if (!context.hasKey(GenerationUsage.class)) return;
-                    try {
-                        String json = line.startsWith("data:") ? line.substring(5).trim() : line;
-                        if (!json.equals("[DONE]")) context.<GenerationUsage>get(GenerationUsage.class)
-                                .observe(objectMapper.readTree(json).path("usageMetadata"));
-                    } catch (Exception ignored) { /* An absent receipt is not zero usage. */ }
-                })
+                .doOnNext(line -> observeUsage(context, line))
                 .map(this::extractTextDelta)
                 .filter(delta -> !delta.isEmpty())
                 .switchIfEmpty(Flux.error(new IllegalStateException("Generation returned no answer")))
@@ -122,7 +118,7 @@ public class GeminiGenerationService {
         ObjectNode requestBody = buildRequest(
                 systemPrompt, userMessage, true, deepMaxOutputTokens, null);
 
-        return webClient.post()
+        return Flux.deferContextual(context -> webClient.post()
                 .uri(url)
                 .header("x-goog-api-key", apiKey)
                 .header("Content-Type", "application/json")
@@ -131,10 +127,20 @@ public class GeminiGenerationService {
                 .bodyToFlux(String.class)
                 .timeout(Duration.ofSeconds(90))
                 .filter(line -> line != null && !line.isBlank())
+                .doOnNext(line -> observeUsage(context, line))
                 .map(this::extractGroundedChunk)
                 .filter(chunk -> !chunk.text().isEmpty() || !chunk.sources().isEmpty())
                 .switchIfEmpty(Flux.error(new IllegalStateException("Research returned no answer")))
-                .onErrorMap(e -> new IllegalStateException("Research provider unavailable"));
+                .onErrorMap(e -> new IllegalStateException("Research provider unavailable")));
+    }
+
+    private void observeUsage(reactor.util.context.ContextView context, String line) {
+        if (!context.hasKey(GenerationUsage.class)) return;
+        try {
+            String json = line.startsWith("data:") ? line.substring(5).trim() : line;
+            if (!json.equals("[DONE]")) context.<GenerationUsage>get(GenerationUsage.class)
+                    .observe(objectMapper.readTree(json).path("usageMetadata"));
+        } catch (Exception ignored) { /* Missing receipts are not zero usage. */ }
     }
 
     /**
@@ -142,23 +148,9 @@ public class GeminiGenerationService {
      * language alignment, compaction, and safety rewrites.
      */
     public String generate(String systemPrompt, String userMessage) {
-        String url = baseUrl + "/models/" + utilityModel + ":generateContent";
-
         ObjectNode requestBody = buildRequest(
                 systemPrompt, userMessage, false, utilityMaxOutputTokens, utilityThinkingBudget);
-
-        String response = webClient.post()
-                .uri(url)
-                .header("x-goog-api-key", apiKey)
-                .header("Content-Type", "application/json")
-                .bodyValue(requestBody.toString())
-                .retrieve()
-                .bodyToMono(String.class)
-                .timeout(Duration.ofSeconds(30))
-                .onErrorMap(e -> new IllegalStateException("Generation provider unavailable"))
-                .block();
-
-        return extractFullText(response);
+        return generateResponse(requestBody, utilityModel, "utility", 30);
     }
 
     /**
@@ -169,7 +161,7 @@ public class GeminiGenerationService {
                                         String userMessage,
                                         List<InlineDocument> documents) {
         ObjectNode requestBody = buildDocumentRequest(systemPrompt, userMessage, documents);
-        return generateDocumentResponse(requestBody, utilityModel);
+        return generateResponse(requestBody, utilityModel, "documents", 45);
     }
 
     public String transcribeAudio(String systemPrompt, byte[] audio) {
@@ -183,25 +175,30 @@ public class GeminiGenerationService {
         config.put("responseMimeType", "application/json");
         config.put("temperature", 0);
         config.put("maxOutputTokens", 2048);
-        return generateDocumentResponse(requestBody, speechModel);
+        return generateResponse(requestBody, speechModel, "transcribe", 45);
     }
 
     public String speechModel() { return speechModel; }
 
-    private String generateDocumentResponse(ObjectNode requestBody, String model) {
-        String url = baseUrl + "/models/" + model + ":generateContent";
+    private String generateResponse(ObjectNode requestBody, String model, String operation, int timeout) {
+        return generateResponse(requestBody, model, operation, timeout, null);
+    }
 
-        String response = webClient.post()
-                .uri(url)
-                .header("x-goog-api-key", apiKey)
-                .header("Content-Type", "application/json")
-                .bodyValue(requestBody.toString())
-                .retrieve()
-                .bodyToMono(String.class)
-                .timeout(Duration.ofSeconds(45))
-                .onErrorMap(e -> new IllegalStateException("Generation provider unavailable"))
-                .block();
-        return extractFullText(response);
+    private String generateResponse(ObjectNode requestBody, String model, String operation, int timeout, GenerationUsage usage) {
+        String url = baseUrl + "/models/" + model + ":generateContent";
+        try (var call = new ModelCallObservation(events, model, operation)) {
+            String response = webClient.post()
+                    .uri(url)
+                    .header("x-goog-api-key", apiKey)
+                    .header("Content-Type", "application/json")
+                    .bodyValue(requestBody.toString())
+                    .retrieve()
+                    .bodyToMono(String.class)
+                    .timeout(Duration.ofSeconds(timeout))
+                    .onErrorMap(e -> new IllegalStateException("Generation provider unavailable"))
+                    .block();
+            return extractFullText(response, call, usage);
+        }
     }
 
     /** Whether Deep mode answers with web search (true) or with the bounded review loop (false). */
@@ -214,26 +211,9 @@ public class GeminiGenerationService {
      * one: no tools, an explicit thinking budget and a capped output.
      */
     String generateDeep(String systemPrompt, String userMessage, GenerationUsage usage) {
-        String url = baseUrl + "/models/" + deepGenerationModel + ":generateContent";
         ObjectNode requestBody = buildRequest(
                 systemPrompt, userMessage, false, deepMaxOutputTokens, deepThinkingBudget);
-
-        String response = webClient.post()
-                .uri(url)
-                .header("x-goog-api-key", apiKey)
-                .header("Content-Type", "application/json")
-                .bodyValue(requestBody.toString())
-                .retrieve()
-                .bodyToMono(String.class)
-                .timeout(Duration.ofSeconds(75))
-                .onErrorMap(e -> new IllegalStateException("Generation provider unavailable"))
-                .block();
-        if (usage != null && response != null) {
-            try {
-                usage.observe(objectMapper.readTree(response).path("usageMetadata"));
-            } catch (Exception ignored) { /* An absent receipt is not zero usage. */ }
-        }
-        return extractFullText(response);
+        return generateResponse(requestBody, deepGenerationModel, "deep_draft", 75, usage);
     }
 
     public String modelFor(boolean deepMode) {
@@ -378,12 +358,15 @@ public class GeminiGenerationService {
         return "";
     }
 
-    private String extractFullText(String responseJson) {
+    private String extractFullText(String responseJson, ModelCallObservation call, GenerationUsage usage) {
         try {
             JsonNode node = objectMapper.readTree(responseJson);
+            if (usage != null) usage.observe(node.path("usageMetadata"));
             JsonNode candidates = node.path("candidates");
             if (candidates.isArray() && !candidates.isEmpty()) {
-                return extractCandidateText(candidates.get(0));
+                String text = extractCandidateText(candidates.get(0));
+                if (!text.isBlank()) call.completed(node.path("usageMetadata"));
+                return text;
             }
         } catch (Exception e) {
             log.error("Failed to parse Gemini response", e);

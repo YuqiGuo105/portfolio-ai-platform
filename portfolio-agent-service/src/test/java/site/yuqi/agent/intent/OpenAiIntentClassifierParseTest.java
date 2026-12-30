@@ -20,7 +20,8 @@ class OpenAiIntentClassifierParseTest {
     void setUp() {
         ToolRegistry registry = new ToolRegistry();
         ReflectionTestUtils.invokeMethod(registry, "init");
-        classifier = new OpenAiIntentClassifier(registry, null, new ObjectMapper());
+        classifier = new OpenAiIntentClassifier(registry, null, new ObjectMapper(),
+                org.mockito.Mockito.mock(site.yuqi.agent.observability.EventRecorder.class));
     }
 
     @Test

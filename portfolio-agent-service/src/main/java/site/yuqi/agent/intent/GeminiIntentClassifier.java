@@ -12,6 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
+import site.yuqi.agent.generation.ModelCallObservation;
+import site.yuqi.agent.observability.EventRecorder;
 import site.yuqi.agent.guide.WebGuideCatalog;
 
 import java.net.URLEncoder;
@@ -46,6 +48,7 @@ public class GeminiIntentClassifier implements IntentClassifier {
 
     private final ToolRegistry toolRegistry;
     private final WebClient.Builder webClientBuilder;
+    private final EventRecorder events;
     private final ObjectMapper objectMapper;
 
     @Value("${agent.model.gemini.api-key:${GEMINI_API_KEY:}}")
@@ -78,7 +81,8 @@ public class GeminiIntentClassifier implements IntentClassifier {
 
     public GeminiIntentClassifier(ToolRegistry toolRegistry,
                                   WebClient.Builder webClientBuilder,
-                                  ObjectMapper objectMapper) {
+                                  ObjectMapper objectMapper, EventRecorder events) {
+        this.events = events;
         this.toolRegistry = toolRegistry;
         this.webClientBuilder = webClientBuilder;
         this.objectMapper = objectMapper;
@@ -152,7 +156,7 @@ public class GeminiIntentClassifier implements IntentClassifier {
                 + ":generateContent";
 
         String content;
-        try {
+        try (var call = new ModelCallObservation(events, model, "intent")) {
             JsonNode resp = client.post()
                     .uri(path)
                     .header("x-goog-api-key", apiKey)
@@ -180,6 +184,7 @@ public class GeminiIntentClassifier implements IntentClassifier {
             if (content == null || content.isBlank()) {
                 throw new IntentClassificationException("Gemini response missing text content.");
             }
+            call.completed(resp.path("usageMetadata"));
         } catch (IntentClassificationException e) {
             throw e;
         } catch (Exception e) {

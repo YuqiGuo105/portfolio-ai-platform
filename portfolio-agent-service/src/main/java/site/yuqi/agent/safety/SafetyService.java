@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import site.yuqi.agent.observability.EventRecorder;
+import site.yuqi.agent.generation.ModelCallObservation;
 import site.yuqi.ai.contracts.event.EventTypes;
 import site.yuqi.ai.contracts.event.PlatformEvent;
 
@@ -246,7 +247,7 @@ public class SafetyService {
                                        boolean enforceInputThreshold) {
         long start = System.currentTimeMillis();
         SafetyCheckResult result;
-        try {
+        try (var call = new ModelCallObservation(eventRecorder, runId, safetyModel, "safety_" + checkType)) {
             String url = geminiBaseUrl + "/models/"
                     + safetyModel + ":generateContent";
             var body = Map.of(
@@ -267,6 +268,7 @@ public class SafetyService {
                     .block();
 
             result = parseModelResult(extractResponseText(response), checkType);
+            call.completed(response.usageMetadata());
             if (enforceInputThreshold) {
                 result = enforceInputBlockThreshold(result);
             }
@@ -419,7 +421,7 @@ public class SafetyService {
         return value == null ? "" : value;
     }
 
-    record GeminiResponse(List<Candidate> candidates) {
+    record GeminiResponse(List<Candidate> candidates, JsonNode usageMetadata) {
         record Candidate(Content content) {
             record Content(List<Part> parts) {
                 record Part(String text) {}

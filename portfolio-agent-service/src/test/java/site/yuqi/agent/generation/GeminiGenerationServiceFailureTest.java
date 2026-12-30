@@ -8,13 +8,18 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
+import site.yuqi.agent.observability.EventRecorder;
+import site.yuqi.ai.contracts.event.PlatformEvent;
+import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.*;
 
 class GeminiGenerationServiceFailureTest {
+    private final EventRecorder events = mock(EventRecorder.class);
 
     private GeminiGenerationService service(HttpStatus status, String body, MediaType type) {
         WebClient.Builder client = WebClient.builder().exchangeFunction(request -> {
@@ -22,7 +27,7 @@ class GeminiGenerationServiceFailureTest {
             assertThat(request.headers().getFirst("x-goog-api-key")).isEqualTo("synthetic-key");
             return Mono.just(ClientResponse.create(status).header("Content-Type", type.toString()).body(body).build());
         });
-        var service = new GeminiGenerationService(client, new ObjectMapper());
+        var service = new GeminiGenerationService(client, new ObjectMapper(), events);
         ReflectionTestUtils.setField(service, "baseUrl", "https://synthetic.invalid");
         ReflectionTestUtils.setField(service, "apiKey", "synthetic-key");
         ReflectionTestUtils.setField(service, "generationModel", "synthetic-standard");
@@ -32,12 +37,54 @@ class GeminiGenerationServiceFailureTest {
     }
 
     @Test
+    void recordsProviderReceiptsWithoutTextAndCleansUpRunScope() {
+        var service = service(HttpStatus.OK, """
+                {"candidates":[{"content":{"parts":[{"text":"private answer"}]}}],
+                 "usageMetadata":{"promptTokenCount":13,"totalTokenCount":25}}
+                """, MediaType.APPLICATION_JSON);
+        var run = java.util.UUID.randomUUID();
+        try (var scope = new ModelCallObservation.RunScope(run)) {
+            assertThat(service.generate("private system", "private question")).isEqualTo("private answer");
+        }
+        service.generate("private system", "private question");
+        var calls = ArgumentCaptor.forClass(PlatformEvent.class);
+        verify(events, times(2)).record(calls.capture());
+        var first = calls.getAllValues().get(0);
+        assertThat(first.runId()).isEqualTo(run);
+        assertThat(first.payload().toString()).doesNotContain("private", "synthetic-key");
+        assertThat(first.payload().get("usage")).isEqualTo(java.util.Map.of("inputTokens", 13L, "outputTokens", 12L));
+        assertThat(calls.getValue().runId()).isNull();
+    }
+
+    @Test
+    void deepStreamKeepsUsageFromMetadataOnlyFrame() {
+        var service = service(HttpStatus.OK, """
+                data: {"candidates":[{"content":{"parts":[{"text":"response"}]}}]}
+
+                data: {"usageMetadata":{"promptTokenCount":9,"totalTokenCount":11}}
+
+                """, MediaType.TEXT_EVENT_STREAM);
+        var usage = new GenerationUsage();
+        service.streamGenerateGrounded("system", "question")
+                .contextWrite(context -> context.put(GenerationUsage.class, usage))
+                .collectList().block(Duration.ofSeconds(3));
+        assertThat(usage.snapshot("unknown")).containsEntry("inputTokens", 9L)
+                .containsEntry("outputTokens", 2L).doesNotContainKey("costUsd");
+    }
+
+    @Test
     void utilityAndDocumentFailuresDoNotExposeProviderDetails() {
         var service = service(HttpStatus.BAD_REQUEST, "synthetic-key private-provider-detail", MediaType.TEXT_PLAIN);
         assertThatThrownBy(() -> service.generate("system", "question"))
                 .hasMessage("Generation provider unavailable").hasNoCause();
         assertThatThrownBy(() -> service.generateWithDocuments("system", "question", java.util.List.of()))
                 .hasMessage("Generation provider unavailable").hasNoCause();
+        var calls = ArgumentCaptor.forClass(PlatformEvent.class);
+        verify(events, times(2)).record(calls.capture());
+        assertThat(calls.getAllValues()).allSatisfy(call -> {
+            assertThat(call.status()).isEqualTo("failed");
+            assertThat(call.payload().toString()).doesNotContain("private", "synthetic-key");
+        });
     }
 
     @Test

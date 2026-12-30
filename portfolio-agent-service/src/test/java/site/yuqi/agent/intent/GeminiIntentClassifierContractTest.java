@@ -33,7 +33,7 @@ class GeminiIntentClassifierContractTest {
         classifier = new GeminiIntentClassifier(registry, WebClient.builder().exchangeFunction(request -> {
             sent.set(request);
             return Mono.just(ClientResponse.create(status).header("Content-Type", "application/json").body(response).build());
-        }), mapper);
+        }), mapper, org.mockito.Mockito.mock(site.yuqi.agent.observability.EventRecorder.class));
         ReflectionTestUtils.setField(classifier, "apiKey", "test-provider-secret");
         ReflectionTestUtils.setField(classifier, "baseUrl", "https://provider.example.test/v1beta");
         ReflectionTestUtils.setField(classifier, "defaultModel", "test-model");

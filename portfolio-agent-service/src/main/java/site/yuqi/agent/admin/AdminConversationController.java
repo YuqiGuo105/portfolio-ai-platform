@@ -46,7 +46,7 @@ public class AdminConversationController {
         return ResponseEntity.ok(conversationService.list(query, hours, limit));
     }
 
-    private boolean isAdminCaller(AuthenticatedPrincipal principal) {
+    static boolean isAdminCaller(AuthenticatedPrincipal principal) {
         if (principal.source() == AuthenticatedPrincipal.Source.INTERNAL_PROXY) return true;
         return principal.roles() != null && principal.roles().stream()
                 .anyMatch(role -> "ADMIN".equalsIgnoreCase(role));

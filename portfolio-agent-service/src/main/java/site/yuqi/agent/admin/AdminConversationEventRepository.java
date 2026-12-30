@@ -39,6 +39,7 @@ public class AdminConversationEventRepository {
                            payload_json ->> 'runId' as run_id
                     from outbox_event
                     where created_at >= ?
+                      and (payload_json #>> '{payload,operation}') is distinct from 'voice_live'
                       and split_part(event_type, '.', 1) in (
                           'agent_run', 'agent_step', 'answer', 'model_call',
                           'retrieval', 'safety', 'tool_call'

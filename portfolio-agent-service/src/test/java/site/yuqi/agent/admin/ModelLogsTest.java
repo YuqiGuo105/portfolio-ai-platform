@@ -1,0 +1,142 @@
+package site.yuqi.agent.admin;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.jdbc.datasource.init.ScriptUtils;
+import org.springframework.mock.web.MockHttpServletRequest;
+import site.yuqi.agent.web.AuthenticatedPrincipal;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class ModelLogsTest {
+    final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
+    final ModelLogRepository database = mock(ModelLogRepository.class);
+    final UUID run = UUID.randomUUID();
+
+    ModelLog row() {
+        return new ModelLog(UUID.randomUUID(), Instant.now(), run, "google", "qwen-test", "intent",
+                "success", 42, 10L, 2L, new BigDecimal("0.000012"), null);
+    }
+
+    BigQueryModelLogs storage(BigQueryModelLogs.Transport transport) {
+        return new BigQueryModelLogs(database, json, "test-project", "ops", "US", Instant.EPOCH, transport);
+    }
+
+    @Test void adminGateAndNoSilentFallback() {
+        var api = new AdminModelLogController(database, Optional.empty());
+        var request = new MockHttpServletRequest();
+        assertThat(api.list(request, "recent", 24, null, "", "", null, null).getStatusCode().value()).isEqualTo(403);
+        request.setAttribute(AuthenticatedPrincipal.REQUEST_ATTR, new AuthenticatedPrincipal(
+                AuthenticatedPrincipal.Source.USER_JWT, "id", null, Set.of("VIEWER")));
+        assertThat(api.list(request, "bigquery", 24, null, "", "", null, null).getStatusCode().value()).isEqualTo(403);
+        request.setAttribute(AuthenticatedPrincipal.REQUEST_ATTR, new AuthenticatedPrincipal(
+                AuthenticatedPrincipal.Source.INTERNAL_PROXY, null, null, Set.of()));
+        assertThat(api.list(request, "bigquery", 24, null, "", "", null, null).getStatusCode().value()).isEqualTo(503);
+        assertThat(api.list(request, "recent", 9999, null, "", "", null, null).getStatusCode().value()).isEqualTo(400);
+        verifyNoInteractions(database);
+        when(database.list(any())).thenReturn(java.util.Collections.nCopies(101, row()));
+        var response = api.list(request, "recent", 24, run, "", "", null, null);
+        assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+        var body = json.valueToTree(response.getBody());
+        assertThat(body.path("items")).hasSize(100);
+        assertThat(body.path("hasMore").asBoolean()).isTrue();
+        assertThat(body.path("bigQueryEnabled").asBoolean()).isFalse();
+    }
+
+    @Test void onlyAcknowledgesSuccessfulRowsAndNeverOnAmbiguousResponse() {
+        var first = row();
+        var second = row();
+        when(database.claim(any())).thenReturn(List.of(first, second));
+        storage((path, body) -> {
+            assertThat(path).isEqualTo("/datasets/ops/tables/model_calls/insertAll");
+            var sent = json.valueToTree(body).at("/rows/0");
+            assertThat(sent.path("insertId").asText()).isEqualTo(first.eventId().toString());
+            assertThat(sent.at("/json/provider").asText()).isEqualTo("qwen");
+            assertThat(sent.at("/json/createdAt").asLong()).isEqualTo(first.createdAt().getEpochSecond());
+            return json.readTree("""
+                    {"kind":"bigquery#tableDataInsertAllResponse","insertErrors":[{"index":1}]}
+                    """);
+        }).export();
+        storage((path, body) -> { throw new IOException("timeout"); }).export();
+        storage((path, body) -> json.readTree("{}")).export();
+        storage((path, body) -> json.readTree("""
+                {"kind":"bigquery#tableDataInsertAllResponse","insertErrors":[{}]}
+                """)).export();
+        verify(database, times(4)).claim(any());
+        verify(database).acknowledge(List.of(first.eventId()));
+        verifyNoMoreInteractions(database);
+    }
+
+    @Test void boundedQueryUsesParametersAndRejectsUnfinishedJobs() throws Exception {
+        var expected = row();
+        var filter = new ModelLog.Filter(Instant.EPOCH, run, "", "private-search", Instant.now(), UUID.randomUUID());
+        var warehouse = storage((path, body) -> {
+            var query = json.valueToTree(body);
+            assertThat(path).isEqualTo("/queries");
+            assertThat(query.path("query").asText()).contains("@since", "@search", "PARTITION BY eventId")
+                    .doesNotContain("private-search", run.toString());
+            assertThat(query.path("maximumBytesBilled").asLong()).isEqualTo(104857600);
+            return json.valueToTree(Map.of("jobComplete", true, "totalRows", "1", "rows",
+                    List.of(Map.of("f", List.of(Map.of("v", json.writeValueAsString(expected)))))));
+        });
+        assertThat(warehouse.list(filter)).containsExactly(expected);
+        assertThatThrownBy(() -> storage((path, body) -> json.readTree("{}")).list(filter))
+                .isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> new BigQueryModelLogs(database, json, "test-project", "bad.name", "US",
+                Instant.EPOCH, null)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "model.logs.test.port", matches = "[0-9]+")
+    void postgresProjectionCursorAndIndependentLeases() throws Exception {
+        String url = "jdbc:postgresql://127.0.0.1:" + System.getProperty("model.logs.test.port") + "/postgres";
+        try (var ds = new SingleConnectionDataSource(url, "testadmin", "", true)) {
+            var jdbc = new JdbcTemplate(ds);
+            jdbc.execute("set search_path = pg_temp");
+            for (String script : List.of("V3__outbox.sql", "V8__model_log_export.sql")) {
+                ScriptUtils.executeSqlScript(ds.getConnection(), new ClassPathResource("db/migration/" + script));
+            }
+            var repo = new ModelLogRepository(jdbc);
+            String payload = """
+                    {"status":"success","runId":"%s","userId":"private","payload":{
+                    "input":"private","output":"private","model":"qwen-test","operation":"intent",
+                    "usage":{"inputTokens":13,"outputTokens":0},"secret":"private"}}
+                    """.formatted(run);
+            jdbc.update("""
+                    insert into outbox_event(event_type, payload_json, created_at)
+                    select 'model_call', ?::jsonb, now() - interval '1 minute' from generate_series(1, 102)
+                    """, payload);
+            jdbc.update("insert into outbox_event(event_type, payload_json) values ('answer', ?::jsonb)", payload);
+            var first = repo.list(new ModelLog.Filter(Instant.EPOCH, run, "success", "qwen", Instant.now(), run));
+            assertThat(first).hasSize(101);
+            assertThat(json.writeValueAsString(first)).doesNotContain("private");
+            assertThat(first.get(0).costUsd()).isNull();
+            assertThat(first.get(0).outputTokens()).isZero();
+            var cursor = first.get(99);
+            var rest = repo.list(new ModelLog.Filter(Instant.EPOCH, run, "", "", cursor.createdAt(), cursor.eventId()));
+            assertThat(rest).hasSize(2).doesNotContainAnyElementsOf(first.subList(0, 100));
+            assertThat(repo.list(new ModelLog.Filter(Instant.EPOCH, run, "failed", "", Instant.now(), run))).isEmpty();
+            assertThat(repo.claim(Instant.EPOCH)).hasSize(102);
+            assertThat(repo.claim(Instant.EPOCH)).isEmpty();
+            repo.acknowledge(List.of(cursor.eventId()));
+            jdbc.update("update outbox_event set bq_retry_at = now()");
+            assertThat(repo.claim(Instant.EPOCH)).hasSize(101).doesNotContain(cursor);
+            assertThat(jdbc.queryForObject("select count(*) from outbox_event where status = 'pending'", Integer.class))
+                    .isEqualTo(103);
+        }
+    }
+}

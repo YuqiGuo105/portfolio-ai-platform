@@ -30,14 +30,14 @@ class ResponseLanguageLiveTest {
         String key = System.getenv("GEMINI_API_KEY");
         assertThat(key).as("Live test requires a server-side API key").isNotBlank();
         var mapper = new ObjectMapper();
-        var generation = new GeminiGenerationService(WebClient.builder(), mapper);
+        var generation = new GeminiGenerationService(WebClient.builder(), mapper, mock(EventRecorder.class));
         ReflectionTestUtils.setField(generation, "apiKey", key);
         ReflectionTestUtils.setField(generation, "baseUrl", "https://generativelanguage.googleapis.com/v1beta");
         ReflectionTestUtils.setField(generation, "generationModel", "gemini-2.5-flash");
         ReflectionTestUtils.setField(generation, "utilityModel", "gemini-2.5-flash-lite");
         ReflectionTestUtils.setField(generation, "maxOutputTokens", 256);
         ReflectionTestUtils.setField(generation, "utilityMaxOutputTokens", 256);
-        var classifier = new GeminiIntentClassifier(mock(ToolRegistry.class), WebClient.builder(), mapper);
+        var classifier = new GeminiIntentClassifier(mock(ToolRegistry.class), WebClient.builder(), mapper, mock(EventRecorder.class));
         ReflectionTestUtils.setField(classifier, "apiKey", key);
         ReflectionTestUtils.setField(classifier, "baseUrl", "https://generativelanguage.googleapis.com/v1beta");
         ReflectionTestUtils.setField(classifier, "defaultModel", "gemini-2.5-flash-lite");

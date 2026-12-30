@@ -19,6 +19,9 @@ spring:
     max-in-memory-size: ${AGENT_HTTP_MAX_IN_MEMORY_SIZE:10MB}
 
 agent:
+  model-logs:
+    bigquery:
+      enabled: ${MODEL_LOG_BQ_ENABLED:false}
   model:
     openai:
       api-key: ${OPENAI_API_KEY:}
