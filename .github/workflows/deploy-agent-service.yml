@@ -31,8 +31,6 @@ env:
   ARTIFACT_REPO:     ${{ vars.ARTIFACT_REPO }}
   IMAGE_NAME:        portfolio-agent-service
   SERVICE_NAME:      portfolio-agent-service
-  MODEL_LOG_BQ_START: ${{ vars.MODEL_LOG_BQ_START }}
-  MODEL_LOG_BQ_ENABLED: ${{ vars.MODEL_LOG_BQ_START != '' && 'true' || 'false' }}
   KNOWLEDGE_SERVICE_NAME: ${{ vars.KNOWLEDGE_SERVICE_NAME || 'knowledge-service' }}
   WIF_PROVIDER:      ${{ vars.WIF_PROVIDER }}
   DEPLOYER_SA_EMAIL: ${{ vars.DEPLOYER_SA_EMAIL }}
@@ -57,7 +55,7 @@ jobs:
 
     steps:
       - name: Require isolated Agent identity for model log jobs
-        if: env.MODEL_LOG_BQ_START != ''
+        if: vars.MODEL_LOG_BQ_START != ''
         run: |
           if [[ "$RUNTIME_SA_EMAIL" != "portfolio-agent-runtime@${PROJECT_ID}.iam.gserviceaccount.com" ]]; then
             echo "BigQuery requires the dedicated Agent service identity."
@@ -115,6 +113,9 @@ jobs:
           echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
 
       - name: Deploy to Cloud Run
+        env:
+          MODEL_LOG_BQ_START: ${{ vars.MODEL_LOG_BQ_START }}
+          MODEL_LOG_BQ_ENABLED: ${{ vars.MODEL_LOG_BQ_START != '' && 'true' || 'false' }}
         run: |
           KNOWLEDGE_SERVICE_BASE_URL="$(gcloud run services describe "${KNOWLEDGE_SERVICE_NAME}" \
             --region="${REGION}" \
