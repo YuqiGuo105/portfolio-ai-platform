@@ -2,7 +2,6 @@ package site.yuqi.agent.admin;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.auth.oauth2.GoogleCredentials;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,13 +15,14 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.io.IOException;
-import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /** Optional warehouse mirror. No network calls from a chat request or during startup. */
 @Component
@@ -32,13 +32,14 @@ public class BigQueryModelLogs {
     private final ModelLogRepository repository;
     private final ObjectMapper mapper;
     private final String table;
-    private final String insertPath;
+    private final String project;
+    private final String dataset;
     private final String location;
     private final Instant start;
     private final Transport transport;
 
     interface Transport {
-        JsonNode post(String path, Object body) throws IOException;
+        JsonNode request(String path, Object body) throws IOException;
     }
 
     @Autowired
@@ -59,7 +60,8 @@ public class BigQueryModelLogs {
         this.repository = repository;
         this.mapper = mapper.copy().disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         this.table = project + "." + dataset + ".model_calls";
-        this.insertPath = "/datasets/" + dataset + "/tables/model_calls/insertAll";
+        this.project = project;
+        this.dataset = dataset;
         this.location = location;
         this.start = start;
         this.transport = transport;
@@ -76,35 +78,46 @@ public class BigQueryModelLogs {
             Instant cutoff = Instant.now().minus(30, ChronoUnit.DAYS);
             var batch = repository.claim(start.isAfter(cutoff) ? start : cutoff);
             if (batch.isEmpty()) return;
-            var rows = batch.stream().map(row -> {
-                ObjectNode fields = mapper.valueToTree(row);
-                fields.put("createdAt", BigDecimal.valueOf(row.createdAt().getEpochSecond())
-                        .add(BigDecimal.valueOf(row.createdAt().getNano(), 9)));
-                return Map.of("insertId", row.eventId().toString(), "json", fields);
-            }).toList();
-            JsonNode result = transport.post(insertPath,
-                    Map.of("rows", rows, "skipInvalidRows", true));
-            if (!"bigquery#tableDataInsertAllResponse".equals(result.path("kind").asText())
-                    || result.has("error") || result.has("insertErrors") && !result.get("insertErrors").isArray()) {
-                throw new IOException("Unexpected insert receipt");
+            String job = "mrpot_" + UUID.randomUUID();
+            var destination = Map.of("projectId", project, "datasetId", dataset, "tableId", "model_calls");
+            var load = Map.of("destinationTable", destination, "sourceFormat", "NEWLINE_DELIMITED_JSON",
+                    "createDisposition", "CREATE_NEVER", "writeDisposition", "WRITE_APPEND");
+            var metadata = Map.of("jobReference", Map.of("jobId", job, "location", location, "projectId", project),
+                    "configuration", Map.of("load", load));
+            String path = "/jobs/" + job + "?location=" + location;
+            JsonNode result = transport.request("/jobs?uploadType=multipart", upload(job, metadata, batch));
+            long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+            while (!"DONE".equals(result.at("/status/state").asText())) {
+                if (!job.equals(result.at("/jobReference/jobId").asText()) || result.has("error")
+                        || System.nanoTime() >= deadline) throw new IOException("Missing load receipt");
+                Thread.sleep(800);
+                result = transport.request(path, null);
             }
-            BitSet rejected = new BitSet(batch.size());
-            for (JsonNode error : result.path("insertErrors")) {
-                JsonNode index = error.path("index");
-                if (!index.isIntegralNumber() || !index.canConvertToInt() || index.intValue() < 0
-                        || index.intValue() >= batch.size()) throw new IOException("Invalid receipt position");
-                rejected.set(index.intValue());
+            // Batch load is atomic. Never acknowledge partial or ambiguous receipts.
+            if (!job.equals(result.at("/jobReference/jobId").asText()) || result.has("error")
+                    || result.path("status").has("errorResult")
+                    || result.at("/statistics/load/outputRows").asInt(-1) != batch.size()) {
+                throw new IOException("Unconfirmed model log load");
             }
-            var accepted = new ArrayList<java.util.UUID>();
-            for (int i = 0; i < batch.size(); i++) {
-                if (!rejected.get(i)) accepted.add(batch.get(i).eventId());
-            }
-            repository.acknowledge(accepted);
-            if (!rejected.isEmpty()) log.warn("BigQuery model log rows pending retry: {}", rejected.cardinality());
+            repository.acknowledge(batch.stream().map(ModelLog::eventId).toList());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         } catch (Exception ex) {
             // Credentials, provider error bodies and row values must never appear in logs.
             log.warn("Model log export pending retry ({})", ex.getClass().getSimpleName());
         }
+    }
+
+    record Upload(String boundary, byte[] bytes) {}
+
+    private Upload upload(String boundary, Object metadata, List<ModelLog> rows) throws IOException {
+        var content = new StringBuilder("--").append(boundary)
+                .append("\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")
+                .append(mapper.writeValueAsString(metadata))
+                .append("\r\n--").append(boundary).append("\r\nContent-Type: application/octet-stream\r\n\r\n");
+        for (ModelLog row : rows) content.append(mapper.writeValueAsString(row)).append('\n');
+        content.append("\r\n--").append(boundary).append("--\r\n");
+        return new Upload(boundary, content.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     public List<ModelLog> list(ModelLog.Filter f) throws IOException {
@@ -121,9 +134,9 @@ public class BigQueryModelLogs {
                     QUALIFY ROW_NUMBER() OVER (PARTITION BY eventId ORDER BY createdAt DESC) = 1
                 ) t ORDER BY createdAt DESC, eventId DESC LIMIT %d
                 """.formatted(table, ModelLog.Filter.PAGE_SIZE + 1);
-        var response = transport.post("/queries", Map.of(
+        var response = transport.request("/queries", Map.of(
                 "query", query, "useLegacySql", false, "parameterMode", "NAMED", "location", location,
-                "maximumBytesBilled", "104857600", "timeoutMs", 8000, "queryParameters", List.of(
+                "maximumBytesBilled", "16777216", "timeoutMs", 8000, "queryParameters", List.of(
                         parameter("since", "TIMESTAMP", f.since().toString()),
                         parameter("before", "TIMESTAMP", f.before().toString()),
                         parameter("beforeId", "STRING", f.beforeId().toString()),
@@ -144,7 +157,8 @@ public class BigQueryModelLogs {
         return Map.of("name", name, "parameterType", Map.of("type", type), "parameterValue", Map.of("value", value));
     }
 
-    private static final class GoogleTransport implements Transport {
+    static final class GoogleTransport implements Transport {
+        private final String base;
         private final RestClient client;
         private GoogleCredentials credentials;
 
@@ -152,8 +166,8 @@ public class BigQueryModelLogs {
             var http = new SimpleClientHttpRequestFactory();
             http.setConnectTimeout(3000);
             http.setReadTimeout(10000);
-            client = RestClient.builder().requestFactory(http)
-                    .baseUrl("https://bigquery.googleapis.com/bigquery/v2/projects/" + project).build();
+            client = RestClient.builder().requestFactory(http).build();
+            base = "/bigquery/v2/projects/" + project;
         }
 
         private synchronized String token() throws IOException {
@@ -163,10 +177,17 @@ public class BigQueryModelLogs {
             return credentials.getAccessToken().getTokenValue();
         }
 
-        @Override public JsonNode post(String path, Object body) throws IOException {
+        @Override public JsonNode request(String path, Object body) throws IOException {
             String token = token();
-            return client.post().uri(path).headers(headers -> headers.setBearerAuth(token))
-                    .body(body).retrieve().body(JsonNode.class);
+            String url = "https://bigquery.googleapis.com" + (body instanceof Upload ? "/upload" : "") + base + path;
+            if (body == null) return client.get().uri(url).headers(h -> h.setBearerAuth(token))
+                    .retrieve().body(JsonNode.class);
+            var request = client.post().uri(url).headers(h -> h.setBearerAuth(token));
+            if (body instanceof Upload upload) {
+                request.header("Content-Type", "multipart/related; boundary=" + upload.boundary());
+                body = upload.bytes();
+            }
+            return request.body(body).retrieve().body(JsonNode.class);
         }
     }
 }

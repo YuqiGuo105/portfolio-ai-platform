@@ -9,8 +9,12 @@ proxy token private. Deploy the agent and V8 migration before enabling the UI.
 
 One record per instrumented Java provider call (intent, input/output safety,
 standard or grounded answer, utility, document and transcription). A model
-outcome is not an overall workflow verdict. Provider-side live voice sessions,
-client-only development fallbacks and non-chat services are not covered.
+outcome is not an overall workflow verdict. The voice relay with
+`VOICE_MODEL_LOGS=true` records one voice_live event at the end of each
+provider session. Its runId is the private conversation UUID when available;
+latencyMs is elapsed call time, not model response latency. Only complete
+Qwen token receipts are summed. Missing or ambiguous usage stays null.
+Client-only development fallbacks and non-chat services are not covered.
 Only calls with a run ID link back to Conversations. Earlier outbox data cannot
 recover missing historical calls or usage. Costs are per-call estimates for
 known models only; never treat them as an invoice or use them for enforcement.
@@ -38,8 +42,8 @@ OPTIONS (require_partition_filter = true, partition_expiration_days = 30);
 ```
 
 Use Application Default Credentials (workload identity, no downloaded key).
-Scope table data read, metadata read, and data update to this table; grant
-query job creation in the billing project. No dataset administration, public
+Limit table read, create, update, and data update to this dedicated dataset;
+grant job creation in the billing project. No dataset administration, public
 access, or BigQuery configuration on the web client.
 
 Agent environment:
@@ -51,6 +55,13 @@ Agent environment:
   activation time unless historical export was separately approved.
 - `MODEL_LOG_BQ_ENABLED=true`: enable both worker and admin reads.
 
+Keep the shared `AGENT_RUNTIME_SA_EMAIL` unchanged. Set the Agent-only
+`AGENT_SERVICE_RUNTIME_SA_EMAIL` to `portfolio-agent-runtime@PROJECT.iam.gserviceaccount.com`
+after provisioning its individual runtime secret bindings. Do not give
+BigQuery permissions to the shared identity. The deployment checks this.
+Use the repository variable `MODEL_LOG_BQ_START` to activate the production
+workflow for the private `mrpot_ops` dataset in the service region. Leave it
+unset to disable export. Use shared batch loads, not streaming inserts.
 One batch of up to 200 records per minute per running instance, limited to
 the last 30 days. Cloud Run suspension may delay the worker. No additional
 always-on compute is required. Rows are leased atomically for five minutes;
@@ -60,13 +71,13 @@ independent of OpenSearch. One destination per deployment; changing datasets
 does not replay previously acknowledged rows.
 
 BigQuery reads are explicit, use named parameters, filter partitions, and cap
-each query at 100 MiB billed. There is no automatic dashboard refresh or
+each query at 16 MiB billed. There is no automatic dashboard refresh or
 unbounded SQL endpoint. This is not a monthly spending cap. Check billing
 and service quotas before activation.
 
 After enabling, use one non-sensitive test conversation. Compare the run in
 Recent and BigQuery, including a missing receipt. Inspect the worker warning
-counts on partial failures. A query error must display an error, not zero rows.
+counts on failed batches. A query error must display an error, not zero rows.
 To stop new exports and cloud reads, disable the flag and restart. This does
 not erase previously exported data or change existing PostgreSQL retention.
 

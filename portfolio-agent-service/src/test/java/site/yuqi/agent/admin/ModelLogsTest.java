@@ -57,27 +57,29 @@ class ModelLogsTest {
         assertThat(body.path("bigQueryEnabled").asBoolean()).isFalse();
     }
 
-    @Test void onlyAcknowledgesSuccessfulRowsAndNeverOnAmbiguousResponse() {
+    @Test void onlyAcknowledgesCompleteAtomicLoads() {
         var first = row();
         var second = row();
         when(database.claim(any())).thenReturn(List.of(first, second));
         storage((path, body) -> {
-            assertThat(path).isEqualTo("/datasets/ops/tables/model_calls/insertAll");
-            var sent = json.valueToTree(body).at("/rows/0");
-            assertThat(sent.path("insertId").asText()).isEqualTo(first.eventId().toString());
-            assertThat(sent.at("/json/provider").asText()).isEqualTo("qwen");
-            assertThat(sent.at("/json/createdAt").asLong()).isEqualTo(first.createdAt().getEpochSecond());
-            return json.readTree("""
-                    {"kind":"bigquery#tableDataInsertAllResponse","insertErrors":[{"index":1}]}
-                    """);
+            assertThat(path).isEqualTo("/jobs?uploadType=multipart");
+            var upload = (BigQueryModelLogs.Upload) body;
+            String mime = new String(upload.bytes(), java.nio.charset.StandardCharsets.UTF_8);
+            String[] parts = mime.split("\r\n\r\n");
+            var metadata = json.readTree(parts[1].split("\r\n")[0]);
+            assertThat(metadata.at("/configuration/load/createDisposition").asText()).isEqualTo("CREATE_NEVER");
+            assertThat(metadata.at("/configuration/load/destinationTable/tableId").asText()).isEqualTo("model_calls");
+            assertThat(json.readValue(parts[2].split("\n")[0], ModelLog.class)).isEqualTo(first);
+            return json.valueToTree(Map.of("jobReference", metadata.path("jobReference"),
+                    "status", Map.of("state", "DONE"), "statistics", Map.of("load", Map.of("outputRows", "2"))));
         }).export();
         storage((path, body) -> { throw new IOException("timeout"); }).export();
         storage((path, body) -> json.readTree("{}")).export();
-        storage((path, body) -> json.readTree("""
-                {"kind":"bigquery#tableDataInsertAllResponse","insertErrors":[{}]}
-                """)).export();
+        storage((path, body) -> json.valueToTree(Map.of("jobReference",
+                Map.of("jobId", ((BigQueryModelLogs.Upload) body).boundary()), "status", Map.of("state", "DONE"),
+                "statistics", Map.of("load", Map.of("outputRows", "1"))))).export();
         verify(database, times(4)).claim(any());
-        verify(database).acknowledge(List.of(first.eventId()));
+        verify(database).acknowledge(List.of(first.eventId(), second.eventId()));
         verifyNoMoreInteractions(database);
     }
 
@@ -89,7 +91,7 @@ class ModelLogsTest {
             assertThat(path).isEqualTo("/queries");
             assertThat(query.path("query").asText()).contains("@since", "@search", "PARTITION BY eventId")
                     .doesNotContain("private-search", run.toString());
-            assertThat(query.path("maximumBytesBilled").asLong()).isEqualTo(104857600);
+            assertThat(query.path("maximumBytesBilled").asLong()).isEqualTo(16777216);
             return json.valueToTree(Map.of("jobComplete", true, "totalRows", "1", "rows",
                     List.of(Map.of("f", List.of(Map.of("v", json.writeValueAsString(expected)))))));
         });
