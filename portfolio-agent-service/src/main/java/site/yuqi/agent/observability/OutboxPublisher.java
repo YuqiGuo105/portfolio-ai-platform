@@ -12,16 +12,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.time.LocalDate;
-import java.time.Instant;
-import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
-/**
- * Polls outbox_event table and bulk-indexes to OpenSearch daily indexes.
- * Index naming: ai-{event_category}-YYYY.MM.DD
- */
+/** One redacted projection per event into the same fixed index the admin timeline uses.
+ * The full event stays in PostgreSQL. Never create per-day or per-category shards. */
 @Slf4j
 @Component
 @RequiredArgsConstructor
@@ -34,66 +31,55 @@ public class OutboxPublisher {
     @Value("${observability.outbox.batch-size:100}")
     private int batchSize;
 
-    private static final Map<String, String> EVENT_TYPE_TO_INDEX = Map.of(
-            "agent_run", "ai-agent-runs",
-            "agent_step", "ai-agent-steps",
-            "model_call", "ai-model-calls",
-            "tool_call", "ai-tool-calls",
-            "retrieval", "ai-retrieval",
-            "safety", "ai-safety",
-            "handoff", "ai-handoff",
-            "answer", "ai-answers",
-            "feedback", "ai-feedback"
-    );
+    static final String TIMELINE = "platform-operation-events-v1";
 
     @Scheduled(fixedDelayString = "${observability.outbox.poll-interval-ms:5000}")
-    public void publishPendingEvents() {
-        List<OutboxRepository.OutboxEvent> pending = outboxRepo.findPendingBatch(batchSize);
+    public synchronized void publishPendingEvents() {
+        var pending = outboxRepo.findPendingBatch(batchSize);
         if (pending.isEmpty()) return;
-
-        try {
-            BulkRequest.Builder bulkBuilder = new BulkRequest.Builder();
-            for (OutboxRepository.OutboxEvent e : pending) {
-                String index = resolveIndex(e.eventType());
-                Map<String, Object> doc = objectMapper.readValue(
-                        e.payloadJson(), new TypeReference<Map<String, Object>>() {});
-                bulkBuilder.operations(op -> op.index(
-                        IndexOperation.of(idx -> idx
-                                .index(index)
-                                .id(e.id().toString())
-                                .document(doc))));
-                bulkBuilder.operations(op -> op.index(
-                        IndexOperation.of(idx -> idx
-                                .index(operationIndex(doc))
-                                .id(String.valueOf(doc.getOrDefault("eventId", e.id())))
-                                .document(operationDocument(doc)))));
-            }
-
-            BulkResponse response = openSearchClient.bulk(bulkBuilder.build());
-            if (!response.errors()) {
-                outboxRepo.markPublished(pending.stream().map(OutboxRepository.OutboxEvent::id).toList());
-                log.debug("Published {} events to OpenSearch", pending.size());
-            } else {
-                log.warn("Bulk index had errors, marking failed with retry for {} events", pending.size());
-                outboxRepo.markFailedWithRetry(pending.stream().map(OutboxRepository.OutboxEvent::id).toList());
-            }
-        } catch (Exception ex) {
-            log.error("Outbox publish failed: {}", ex.getMessage());
-            outboxRepo.markFailedWithRetry(pending.stream().map(OutboxRepository.OutboxEvent::id).toList());
-        }
-    }
-
-    private String operationIndex(Map<String, Object> doc) {
-        Object timestamp = doc.get("timestamp");
-        LocalDate date = LocalDate.now();
-        if (timestamp != null) {
+        var sent = new ArrayList<UUID>();
+        var failed = new ArrayList<UUID>();
+        var published = new ArrayList<UUID>();
+        var builder = new BulkRequest.Builder();
+        for (var event : pending) {
             try {
-                date = Instant.parse(String.valueOf(timestamp)).atZone(java.time.ZoneOffset.UTC).toLocalDate();
-            } catch (RuntimeException ignored) {
-                // Current date keeps legacy events queryable if their timestamp is malformed.
+                Map<String, Object> doc = objectMapper.readValue(event.payloadJson(), new TypeReference<>() {});
+                doc.putIfAbsent("eventId", event.id().toString());
+                var projection = operationDocument(doc);
+                builder.operations(op -> op.index(IndexOperation.of(idx -> idx.index(TIMELINE)
+                        .id(doc.get("eventId").toString()).document(projection))));
+                sent.add(event.id());
+            } catch (Exception invalid) {
+                failed.add(event.id());
+                log.warn("Invalid outbox event id={} type={}", event.id(), invalid.getClass().getSimpleName());
             }
         }
-        return "platform-operation-events-" + date.format(DateTimeFormatter.ISO_LOCAL_DATE);
+        if (!sent.isEmpty()) {
+            try {
+                BulkResponse response = openSearchClient.bulk(builder.build());
+                // OpenSearch returns items in submission order, including partial failures.
+                if (response.items().size() != sent.size()) throw new IllegalStateException("Incomplete receipt");
+                for (int i = 0; i < sent.size(); i++) {
+                    var item = response.items().get(i);
+                    var id = sent.get(i);
+                    if (item.error() == null && item.status() >= 200 && item.status() < 300) {
+                        published.add(id);
+                    } else {
+                        failed.add(id);
+                        String type = item.error() == null ? null : item.error().type();
+                        log.warn("OpenSearch write rejected index={} id={} status={} type={}", TIMELINE, id,
+                                item.status(), type != null && type.matches("[a-z_]{1,100}") ? type : "unknown");
+                    }
+                }
+            } catch (Exception ex) {
+                log.warn("OpenSearch bulk receipt unavailable count={} type={}", sent.size(), ex.getClass().getSimpleName());
+                failed.clear();
+                published.clear();
+                pending.forEach(e -> failed.add(e.id()));
+            }
+        }
+        if (!published.isEmpty()) outboxRepo.markPublished(published);
+        if (!failed.isEmpty()) outboxRepo.markFailedWithRetry(failed);
     }
 
     private Map<String, Object> operationDocument(Map<String, Object> doc) {
@@ -142,9 +128,4 @@ public class OutboxPublisher {
         if (value != null && (!(value instanceof String text) || !text.isBlank())) target.put(key, value);
     }
 
-    private String resolveIndex(String eventType) {
-        String prefix = EVENT_TYPE_TO_INDEX.getOrDefault(eventType, "ai-events");
-        String dateSuffix = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
-        return prefix + "-" + dateSuffix;
-    }
 }

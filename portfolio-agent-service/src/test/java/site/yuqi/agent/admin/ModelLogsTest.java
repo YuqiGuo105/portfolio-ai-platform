@@ -60,7 +60,7 @@ class ModelLogsTest {
     @Test void onlyAcknowledgesCompleteAtomicLoads() {
         var first = row();
         var second = row();
-        when(database.claim(any())).thenReturn(List.of(first, second));
+        when(database.claim(any(), eq(0))).thenReturn(List.of(first, second));
         storage((path, body) -> {
             assertThat(path).isEqualTo("/jobs?uploadType=multipart");
             var upload = (BigQueryModelLogs.Upload) body;
@@ -78,9 +78,25 @@ class ModelLogsTest {
         storage((path, body) -> json.valueToTree(Map.of("jobReference",
                 Map.of("jobId", ((BigQueryModelLogs.Upload) body).boundary()), "status", Map.of("state", "DONE"),
                 "statistics", Map.of("load", Map.of("outputRows", "1"))))).export();
-        verify(database, times(4)).claim(any());
+        verify(database, times(4)).claim(any(), eq(0));
         verify(database).acknowledge(List.of(first.eventId(), second.eventId()));
         verifyNoMoreInteractions(database);
+    }
+
+    @Test void recoversLoadReceiptWithoutUploadingAgain() {
+        var item = row();
+        when(database.claim(any(), eq(0))).thenReturn(List.of(item));
+        var job = new java.util.concurrent.atomic.AtomicReference<String>();
+        storage((path, body) -> {
+            if (body instanceof BigQueryModelLogs.Upload upload) {
+                assertThat(job.compareAndSet(null, upload.boundary())).isTrue();
+                throw new org.springframework.web.client.ResourceAccessException("timeout");
+            }
+            assertThat(path).isEqualTo("/jobs/" + job.get() + "?location=US");
+            return json.valueToTree(Map.of("jobReference", Map.of("jobId", job.get()),
+                    "status", Map.of("state", "DONE"), "statistics", Map.of("load", Map.of("outputRows", "1"))));
+        }).export();
+        verify(database).acknowledge(List.of(item.eventId()));
     }
 
     @Test void boundedQueryUsesParametersAndRejectsUnfinishedJobs() throws Exception {
@@ -132,11 +148,12 @@ class ModelLogsTest {
             var rest = repo.list(new ModelLog.Filter(Instant.EPOCH, run, "", "", cursor.createdAt(), cursor.eventId()));
             assertThat(rest).hasSize(2).doesNotContainAnyElementsOf(first.subList(0, 100));
             assertThat(repo.list(new ModelLog.Filter(Instant.EPOCH, run, "failed", "", Instant.now(), run))).isEmpty();
-            assertThat(repo.claim(Instant.EPOCH)).hasSize(102);
-            assertThat(repo.claim(Instant.EPOCH)).isEmpty();
+            assertThat(repo.claim(Instant.EPOCH, 90)).isEmpty();
+            assertThat(repo.claim(Instant.EPOCH, 0)).hasSize(102);
+            assertThat(repo.claim(Instant.EPOCH, 0)).isEmpty();
             repo.acknowledge(List.of(cursor.eventId()));
             jdbc.update("update outbox_event set bq_retry_at = now()");
-            assertThat(repo.claim(Instant.EPOCH)).hasSize(101).doesNotContain(cursor);
+            assertThat(repo.claim(Instant.EPOCH, 0)).hasSize(101).doesNotContain(cursor);
             assertThat(jdbc.queryForObject("select count(*) from outbox_event where status = 'pending'", Integer.class))
                     .isEqualTo(103);
         }

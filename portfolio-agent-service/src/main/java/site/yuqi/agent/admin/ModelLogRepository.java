@@ -52,17 +52,18 @@ public class ModelLogRepository {
                 f.search(), Timestamp.from(f.before()), f.beforeId(), ModelLog.Filter.PAGE_SIZE + 1);
     }
 
-    public List<ModelLog> claim(Instant start) {
+    public List<ModelLog> claim(Instant start, int minimumAgeSeconds) {
         return jdbc.query("""
                 with batch as (
                     select id from outbox_event
                     where event_type = 'model_call' and bq_delivered_at is null
                       and created_at >= ? and (bq_retry_at is null or bq_retry_at <= now())
+                      and created_at <= now() - make_interval(secs => ?)
                     order by created_at, id limit 200 for update skip locked
                 )
                 update outbox_event e set bq_retry_at = now() + interval '5 minutes'
                 from batch where e.id = batch.id returning
-                """ + COLUMNS, ROW, Timestamp.from(start));
+                """ + COLUMNS, ROW, Timestamp.from(start), minimumAgeSeconds);
     }
 
     public void acknowledge(List<UUID> ids) {

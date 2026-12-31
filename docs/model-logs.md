@@ -62,13 +62,27 @@ BigQuery permissions to the shared identity. The deployment checks this.
 Use the repository variable `MODEL_LOG_BQ_START` to activate the production
 workflow for the private `mrpot_ops` dataset in the service region. Leave it
 unset to disable export. Use shared batch loads, not streaming inserts.
-One batch of up to 200 records per minute per running instance, limited to
-the last 30 days. Cloud Run suspension may delay the worker. No additional
-always-on compute is required. Rows are leased atomically for five minutes;
+Each batch contains up to 200 records from the last 30 days. With
+`MODEL_LOG_SYNC_ENABLED=true`, the agent signals after commit and voice
+signals after its durable insert (`VOICE_LOG_DISPATCH=true`). The internal
+POST to `MODEL_LOG_SYNC_ORIGIN/internal/model-logs/dispatch` has no payload.
+It requires a Google ID token for that exact URL from a workload subject
+in `MODEL_LOG_SYNC_SUBJECTS` (agent and relay only). The request stays active
+during export. A minute timer retries missed notifications, leaving fresh rows
+to dispatch for the first 45 seconds. Cloud Run suspension can still delay
+recovery. No additional always-on compute is required.
+Rows are leased atomically for five minutes;
 only acknowledged rows are marked delivered. An ambiguous receipt may cause a
 duplicate insert; the admin query deduplicates by eventId. Delivery state is
 independent of OpenSearch. One destination per deployment; changing datasets
 does not replay previously acknowledged rows.
+
+OpenSearch uses one allowlisted projection in the existing admin timeline
+`platform-operation-events-v1`, not new daily copies in `ai-*` and
+`platform-operation-events-YYYY-MM-DD`. Legacy indices are not migrated.
+Search and scheduled polling share a 90-second row lease. Successful items
+are acknowledged individually; only failures retry. A 204 dispatch is not
+proof of either write: verify the database receipts and both destinations.
 
 BigQuery reads are explicit, use named parameters, filter partitions, and cap
 each query at 16 MiB billed. There is no automatic dashboard refresh or

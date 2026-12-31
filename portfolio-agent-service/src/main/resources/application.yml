@@ -20,6 +20,8 @@ spring:
 
 agent:
   model-logs:
+    dispatch:
+      enabled: ${MODEL_LOG_SYNC_ENABLED:false}
     bigquery:
       enabled: ${MODEL_LOG_BQ_ENABLED:false}
   model:

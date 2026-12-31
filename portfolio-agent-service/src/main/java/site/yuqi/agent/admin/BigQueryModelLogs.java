@@ -10,6 +10,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -37,6 +38,9 @@ public class BigQueryModelLogs {
     private final String location;
     private final Instant start;
     private final Transport transport;
+
+    @Value("${agent.model-logs.dispatch.enabled:false}")
+    private boolean dispatchEnabled;
 
     interface Transport {
         JsonNode request(String path, Object body) throws IOException;
@@ -70,13 +74,19 @@ public class BigQueryModelLogs {
     // Fixed-rate reactive scheduling keeps ADC and warehouse I/O off the shared scheduler.
     @Scheduled(fixedRate = 60_000, initialDelay = 5_000)
     public Mono<Void> exportPending() {
-        return Mono.<Void>fromRunnable(this::export).subscribeOn(Schedulers.boundedElastic());
+        // On wake-up, let the request with allocated CPU claim fresh rows before the timer.
+        return Mono.<Void>fromRunnable(() -> export(dispatchEnabled ? 45 : 0))
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     void export() {
+        export(0);
+    }
+
+    private synchronized void export(int minimumAgeSeconds) {
         try {
             Instant cutoff = Instant.now().minus(30, ChronoUnit.DAYS);
-            var batch = repository.claim(start.isAfter(cutoff) ? start : cutoff);
+            var batch = repository.claim(start.isAfter(cutoff) ? start : cutoff, minimumAgeSeconds);
             if (batch.isEmpty()) return;
             String job = "mrpot_" + UUID.randomUUID();
             var destination = Map.of("projectId", project, "datasetId", dataset, "tableId", "model_calls");
@@ -85,7 +95,13 @@ public class BigQueryModelLogs {
             var metadata = Map.of("jobReference", Map.of("jobId", job, "location", location, "projectId", project),
                     "configuration", Map.of("load", load));
             String path = "/jobs/" + job + "?location=" + location;
-            JsonNode result = transport.request("/jobs?uploadType=multipart", upload(job, metadata, batch));
+            JsonNode result;
+            try {
+                result = transport.request("/jobs?uploadType=multipart", upload(job, metadata, batch));
+            } catch (ResourceAccessException ambiguous) {
+                // The server may already be loading this batch. Recover that receipt before retrying.
+                result = transport.request(path, null);
+            }
             long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
             while (!"DONE".equals(result.at("/status/state").asText())) {
                 if (!job.equals(result.at("/jobReference/jobId").asText()) || result.has("error")
@@ -100,6 +116,7 @@ public class BigQueryModelLogs {
                 throw new IOException("Unconfirmed model log load");
             }
             repository.acknowledge(batch.stream().map(ModelLog::eventId).toList());
+            log.info("BigQuery batch delivered rows={} job={}", batch.size(), job);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         } catch (Exception ex) {
